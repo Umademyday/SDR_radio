@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import argparse
 import math
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
 
 # The stdlib module is named `signal` and so is scipy's DSP module, which this
 # file leans on heavily. Importing the handful of process-signal names directly
@@ -57,7 +60,18 @@ from fm_dsp import (
     discriminate_fm_to_hz,
 )
 
-AUTO_GAIN_FLAG = "0"  # rtl_sdr reads a gain of 0 as "let the tuner decide"
+# rtl_tcp control protocol: a one-byte command followed by a big-endian uint32.
+RTL_TCP_SET_FREQUENCY = 0x01
+RTL_TCP_SET_SAMPLE_RATE = 0x02
+RTL_TCP_SET_GAIN_MODE = 0x03  # 0 = let the tuner decide, 1 = manual
+RTL_TCP_SET_GAIN = 0x04  # tenths of a dB
+RTL_TCP_HEADER_BYTES = 12  # "RTL0", tuner type, gain count
+RTL_TCP_STARTUP_TIMEOUT_S = 15.0
+TENTHS_OF_A_DB = 10
+
+# Samples already in flight when a retune is sent still belong to the old
+# station. Two blocks is enough to flush them and let the PLL settle.
+BLOCKS_DISCARDED_AFTER_RETUNE = 2
 
 DEFAULT_STATION_MHZ = 88.2  # Radio Nacional, Madrid
 DEFAULT_TUNER_GAIN_DB = 33.8  # a good starting point for strong local FM
@@ -87,6 +101,53 @@ DC_BLOCKER_POLE = 0.999  # high-pass corner at about 8 Hz at 50 kS/s
 DEFAULT_VOLUME = 0.7
 SHUTDOWN_GRACE_S = 2.0  # how long a child gets to exit before it is killed
 SCOPE_JOIN_TIMEOUT_S = 10.0  # long enough for both children to be reaped
+
+
+def station_hz_from_mhz(station_mhz: float) -> int:
+    """The one place a station in MHz becomes a hardware frequency in Hz.
+
+    Both the `--station` flag and the tuning slider come through here, so the
+    two can never disagree. `round` keeps it exact: 88.2 * 1e6 is 88200000.00000001
+    in binary floating point, and truncating that kind of value is how tuners
+    end up 1 Hz low.
+
+    There is no offset tuning in this receiver: the DSP assumes the wanted
+    station sits at 0 Hz after mixing, so the tuner is parked directly on it.
+    If an IF offset is ever added, it belongs here and nowhere else.
+    """
+    return int(round(station_mhz * 1_000_000))
+
+
+class TuneRequest:
+    """A retune asked for by the GUI, applied by the receive loop.
+
+    The slider runs on the GUI thread and must never touch the SDR directly;
+    it leaves an integer frequency here instead, and the receive loop picks it
+    up between blocks, where interrupting the stream is safe.
+    """
+
+    def __init__(self, station_hz: int) -> None:
+        self._lock = threading.Lock()
+        self._pending: int | None = None
+        self._current_hz = int(station_hz)
+
+    def request(self, station_hz: int) -> None:
+        """Called from the GUI thread."""
+        with self._lock:
+            self._pending = int(station_hz)
+
+    def take(self) -> int | None:
+        """Called from the audio thread. Returns None when nothing was asked."""
+        with self._lock:
+            pending, self._pending = self._pending, None
+            if pending is not None:
+                self._current_hz = pending
+        return pending
+
+    @property
+    def current_hz(self) -> int:
+        with self._lock:
+            return self._current_hz
 
 
 class StopRequest:
@@ -207,6 +268,20 @@ class FmReceiver:
     """The whole live chain: one complex I/Q block in, one PCM audio block out."""
 
     def __init__(self, volume: float) -> None:
+        self._volume = volume
+        self.last_deviation_rms_hz = 0.0
+        self.last_audio_peak_fraction = 0.0
+        self.reset()
+
+    def reset(self) -> None:
+        """Throw away every filter's memory of the previous station.
+
+        Each stage holds state that is only meaningful for the signal that
+        produced it: the decimators keep overlap samples, the discriminator the
+        previous I/Q sample, the de-emphasis and DC-blocker their delay lines.
+        Carried across a retune they produce an audible crack, so a new station
+        starts from silence.
+        """
         self._station_decimator = PolyphaseDecimator(
             design_station_filter(), BASEBAND_DECIMATION_FACTOR, np.complex128
         )
@@ -216,9 +291,6 @@ class FmReceiver:
         )
         self._deemphasis = make_deemphasis_filter()
         self._dc_blocker = make_dc_blocker()
-        self._volume = volume
-        self.last_deviation_rms_hz = 0.0
-        self.last_audio_peak_fraction = 0.0
 
     def process(self, iq_at_capture_rate: np.ndarray) -> np.ndarray:
         iq_at_baseband_rate = self._station_decimator.process(iq_at_capture_rate)
@@ -255,30 +327,97 @@ def open_speakers() -> subprocess.Popen:
         )
 
 
-def open_dongle_stream(station_hz: float, gain_db: float | str) -> subprocess.Popen:
-    """Start `rtl_sdr` writing raw CU8 to a pipe.
+def _free_tcp_port() -> int:
+    """Ask the OS for an unused port, so two receivers can run side by side."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
 
-    The dongle is driven through the `rtl_sdr` command rather than the pyrtlsdr
-    bindings: pyrtlsdr 0.5.1 insists on the rtlsdr_set_dithering symbol, which
-    the V4-aware librtlsdr 2.0.3 does not export, so importing it fails outright.
-    Piping costs nothing and has a real advantage -- `rtl_sdr` emits the very
-    same CU8 bytes that decode_fm.py reads from a file, so live and offline
-    input share one reader.
+
+class RtlTcpDongle:
+    """The SDR, driven through `rtl_tcp` so it can be retuned while streaming.
+
+    `rtl_sdr` takes its frequency on the command line and cannot be retuned:
+    changing station would mean killing the process and reopening the device,
+    which drops the stream every time the slider moves. `rtl_tcp` serves the
+    same CU8 bytes over a socket *and* accepts control commands, so the device
+    stays open from the first tune to shutdown.
+
+    (pyrtlsdr would be the obvious alternative and still cannot be used: it
+    binds rtlsdr_set_dithering at import, which V4-aware librtlsdr 2.0+ does
+    not export.)
+
+    The bytes on the socket are the same CU8 that `decode_fm.py` reads from a
+    file, so the reader is still shared.
     """
-    gain_argument = AUTO_GAIN_FLAG if gain_db == "auto" else f"{float(gain_db):.1f}"
-    command = [
-        "rtl_sdr",
-        "-f", str(int(station_hz)),
-        "-s", str(int(CAPTURE_SAMPLE_RATE_HZ)),
-        "-g", gain_argument,
-        "-",
-    ]
-    try:
-        return subprocess.Popen(command, stdout=subprocess.PIPE)
-    except FileNotFoundError:
-        raise SystemExit(
-            "error: `rtl_sdr` not found. Install it with:  brew install librtlsdr"
-        )
+
+    def __init__(self, station_hz: int, gain_db: float | str) -> None:
+        self._port = _free_tcp_port()
+        command = [
+            "rtl_tcp",
+            "-a", "127.0.0.1",
+            "-p", str(self._port),
+            "-f", str(int(station_hz)),
+            "-s", str(int(CAPTURE_SAMPLE_RATE_HZ)),
+        ]
+        try:
+            self._server = subprocess.Popen(command)
+        except FileNotFoundError:
+            raise SystemExit(
+                "error: `rtl_tcp` not found. Install it with:  brew install librtlsdr"
+            )
+
+        self._socket = self._connect()
+        self.stream = self._socket.makefile("rb")
+        self._apply_gain(gain_db)
+
+    def _connect(self) -> socket.socket:
+        """Wait for the server to claim the dongle, then connect."""
+        deadline = time.monotonic() + RTL_TCP_STARTUP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self._server.poll() is not None:
+                raise SystemExit(
+                    "error: rtl_tcp exited before it could serve the dongle. "
+                    "Is it plugged in, and is nothing else (Gqrx, rtl_fm) using it?"
+                )
+            try:
+                connection = socket.create_connection(("127.0.0.1", self._port), timeout=5)
+            except (ConnectionRefusedError, OSError):
+                time.sleep(0.2)
+                continue
+            connection.recv(RTL_TCP_HEADER_BYTES)  # "RTL0", tuner type, gain count
+            return connection
+        self._server.terminate()
+        raise SystemExit("error: rtl_tcp did not start within "
+                         f"{RTL_TCP_STARTUP_TIMEOUT_S:.0f}s.")
+
+    def _send(self, command: int, value: int) -> None:
+        self._socket.sendall(struct.pack(">BI", command, value & 0xFFFFFFFF))
+
+    def _apply_gain(self, gain_db: float | str) -> None:
+        if gain_db == "auto":
+            self._send(RTL_TCP_SET_GAIN_MODE, 0)
+            return
+        self._send(RTL_TCP_SET_GAIN_MODE, 1)
+        self._send(RTL_TCP_SET_GAIN, int(round(float(gain_db) * TENTHS_OF_A_DB)))
+
+    def tune_to(self, station_hz: int) -> None:
+        """Retune without reopening the device. Safe only between I/Q blocks."""
+        self._send(RTL_TCP_SET_FREQUENCY, int(station_hz))
+
+    def close(self) -> None:
+        """Drop the connection first, so a blocked server write cannot hang us."""
+        for closeable in (self.stream, self._socket):
+            try:
+                closeable.close()
+            except OSError:
+                pass
+        self._server.terminate()
+        try:
+            self._server.wait(timeout=SHUTDOWN_GRACE_S)
+        except subprocess.TimeoutExpired:
+            self._server.kill()
+            self._server.wait()
 
 
 def read_exactly(stream, byte_count: int) -> bytes:
@@ -294,10 +433,28 @@ def read_exactly(stream, byte_count: int) -> bytes:
     return b"".join(chunks)
 
 
-def report_progress(receiver: FmReceiver, elapsed_s: float, overwrite: bool) -> None:
+def retune(
+    dongle: RtlTcpDongle, receiver: FmReceiver, station_hz: int, block_bytes: int
+) -> None:
+    """Move to a new station between blocks, leaving nothing of the old one.
+
+    The device, the audio stream and the scope window all stay open; only the
+    tuner moves. Samples already in flight were captured on the old frequency,
+    so they are read and dropped rather than played.
+    """
+    dongle.tune_to(station_hz)
+    for _ in range(BLOCKS_DISCARDED_AFTER_RETUNE):
+        read_exactly(dongle.stream, block_bytes)
+    receiver.reset()
+
+
+def report_progress(
+    receiver: FmReceiver, station_hz: int, elapsed_s: float, overwrite: bool
+) -> None:
     """One status line. A PyCharm console is not a terminal and ignores '\\r',
     so there the line is reprinted at intervals instead of spamming every block."""
     status = (
+        f"{station_hz / 1e6:6.1f} MHz   "
         f"{elapsed_s:6.1f} s   "
         f"deviation {receiver.last_deviation_rms_hz / 1e3:5.1f} kHz rms   "
         f"audio {receiver.last_audio_peak_fraction * 100:5.1f} % of full scale"
@@ -312,6 +469,7 @@ def receive_until_interrupted(
     seconds: float | None,
     stop: StopRequest,
     on_audio_block: Callable[[np.ndarray], None] | None = None,
+    tune: TuneRequest | None = None,
 ) -> None:
     """Pump blocks from the dongle to the speakers until Ctrl-C or the time limit.
 
@@ -319,7 +477,7 @@ def receive_until_interrupted(
     the oscilloscope shows exactly what is audible and each block is decoded
     only once. It must return quickly: it runs in the audio path.
     """
-    dongle = open_dongle_stream(station_hz, gain_db)
+    dongle = RtlTcpDongle(station_hz, gain_db)
     speakers = open_speakers()
     console_overwrites = sys.stdout.isatty()
     block_bytes = READ_BLOCK_SAMPLES * BYTES_PER_COMPLEX_SAMPLE
@@ -343,7 +501,11 @@ def receive_until_interrupted(
         while not stop.requested and (
             blocks_to_play is None or blocks_played < blocks_to_play
         ):
-            raw_block = read_exactly(dongle.stdout, block_bytes)
+            requested_hz = tune.take() if tune is not None else None
+            if requested_hz is not None:
+                retune(dongle, receiver, requested_hz, block_bytes)
+
+            raw_block = read_exactly(dongle.stream, block_bytes)
             if len(raw_block) < block_bytes:
                 print("\nthe dongle stopped sending samples.", file=sys.stderr)
                 break
@@ -356,7 +518,12 @@ def receive_until_interrupted(
             blocks_played += 1
             elapsed_s = blocks_played * BLOCK_DURATION_S
             if elapsed_s >= next_report_s:
-                report_progress(receiver, elapsed_s, console_overwrites)
+                report_progress(
+                    receiver,
+                    tune.current_hz if tune is not None else int(station_hz),
+                    elapsed_s,
+                    console_overwrites,
+                )
                 next_report_s = elapsed_s + PROGRESS_INTERVAL_S
     except KeyboardInterrupt:  # Ctrl-C before the handlers were installed
         pass
@@ -368,17 +535,16 @@ def receive_until_interrupted(
         print("stopped.")
 
 
-def shut_down(dongle: subprocess.Popen, speakers: subprocess.Popen) -> None:
-    """Stop both child processes without deadlocking on a full pipe.
+def shut_down(dongle: RtlTcpDongle, speakers: subprocess.Popen) -> None:
+    """Stop both child processes without deadlocking on a stalled stream.
 
-    `rtl_sdr` can be parked inside a write to a pipe nobody is draining any
-    more, where a polite SIGTERM may never be acted on. Closing our read end
-    first breaks that write, and anything still alive after the grace period
-    is killed outright.
+    `rtl_tcp` can be parked inside a write to a socket nobody is draining any
+    more, where a polite SIGTERM may never be acted on. `RtlTcpDongle.close()`
+    drops the connection first to break that write, then terminates and finally
+    kills the server. `play` gets its stdin closed so it can drain what it
+    already holds.
     """
-    dongle.terminate()
-    if dongle.stdout:
-        dongle.stdout.close()
+    dongle.close()
 
     if speakers.stdin:
         try:
@@ -386,12 +552,11 @@ def shut_down(dongle: subprocess.Popen, speakers: subprocess.Popen) -> None:
         except BrokenPipeError:
             pass
 
-    for process in (dongle, speakers):
-        try:
-            process.wait(timeout=SHUTDOWN_GRACE_S)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    try:
+        speakers.wait(timeout=SHUTDOWN_GRACE_S)
+    except subprocess.TimeoutExpired:
+        speakers.kill()
+        speakers.wait()
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -422,7 +587,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run_with_scope(
-    station_hz: float,
+    station_hz: int,
     gain_db: float | str,
     receiver: FmReceiver,
     seconds: float | None,
@@ -446,11 +611,13 @@ def run_with_scope(
         return 2
 
     latest_block = LatestAudioBlock()
+    tune = TuneRequest(station_hz)
 
     def pump_audio() -> None:
         try:
             receive_until_interrupted(
-                station_hz, gain_db, receiver, seconds, stop, latest_block.publish
+                station_hz, gain_db, receiver, seconds, stop,
+                latest_block.publish, tune,
             )
         finally:
             stop.request()  # closes the window if playback ended on its own
@@ -458,7 +625,15 @@ def run_with_scope(
     receiver_thread = threading.Thread(target=pump_audio, name="fm-receiver", daemon=True)
     receiver_thread.start()
 
-    AudioScope(LIVE_AUDIO_SAMPLE_RATE_HZ, station_hz / 1e6, latest_block, stop).run()
+    # The slider hands back MHz and the station-to-hardware conversion happens
+    # here, through the same function the --station flag uses.
+    AudioScope(
+        LIVE_AUDIO_SAMPLE_RATE_HZ,
+        station_hz / 1e6,
+        latest_block,
+        stop,
+        on_tune=lambda station_mhz: tune.request(station_hz_from_mhz(station_mhz)),
+    ).run()
     receiver_thread.join(timeout=SCOPE_JOIN_TIMEOUT_S)
     return 0
 
@@ -466,7 +641,7 @@ def run_with_scope(
 def main(argv: list[str] | None = None) -> int:
     arguments = parse_arguments(argv)
     gain_db = "auto" if str(arguments.gain).lower() == "auto" else float(arguments.gain)
-    station_hz = arguments.station * 1e6
+    station_hz = station_hz_from_mhz(arguments.station)
 
     receiver = FmReceiver(volume=arguments.volume)
     stop = StopRequest()

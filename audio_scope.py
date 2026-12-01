@@ -19,6 +19,9 @@ import threading
 
 import numpy as np
 from matplotlib import pyplot
+from matplotlib.widgets import Slider
+
+from typing import Callable
 
 from fm_dsp import INT16_MAX
 
@@ -34,6 +37,16 @@ SPECTRUM_SAMPLES = 4_096
 SPECTRUM_MAX_HZ = 15_000  # the mono audio band; everything above it was filtered out
 SPECTRUM_FLOOR_DBFS = -90.0
 AMPLITUDE_FLOOR = 1e-12  # keeps log10 away from zero on digital silence
+
+# --- tuning slider ----------------------------------------------------------
+# The slider works in whole 100 kHz ticks, never in MHz floats: 87.5-108.0 MHz
+# is ticks 875 to 1080. Integer ticks cannot drift, so a station is always
+# exactly on the grid no matter how far the slider is dragged.
+TUNING_STEP_HZ = 100_000
+FM_BAND_MIN_TICK = 875  # 87.5 MHz
+FM_BAND_MAX_TICK = 1080  # 108.0 MHz
+SLIDER_AXES_RECT = (0.12, 0.04, 0.76, 0.03)
+PLOT_AREA_RECT = (0.0, 0.10, 1.0, 1.0)  # leaves room under the plots
 
 
 class LatestAudioBlock:
@@ -139,8 +152,19 @@ def amplitude_spectrum_dbfs(audio_pcm16: np.ndarray) -> np.ndarray:
     return 20.0 * np.log10(np.maximum(amplitude, AMPLITUDE_FLOOR))
 
 
+def station_mhz_to_tick(station_mhz: float) -> int:
+    """Nearest 100 kHz tick, clamped to the broadcast band."""
+    tick = int(round(station_mhz * 1_000_000 / TUNING_STEP_HZ))
+    return max(FM_BAND_MIN_TICK, min(FM_BAND_MAX_TICK, tick))
+
+
+def tick_to_station_mhz(tick: int) -> float:
+    """A tick back to MHz, exact to one decimal place."""
+    return int(tick) * TUNING_STEP_HZ / 1_000_000
+
+
 class AudioScope:
-    """One window, two plots: the audio waveform and its spectrum."""
+    """One window, two plots and a tuning slider."""
 
     def __init__(
         self,
@@ -148,6 +172,7 @@ class AudioScope:
         station_mhz: float,
         latest_block: LatestAudioBlock,
         stop,
+        on_tune: "Callable[[float], None] | None" = None,
     ) -> None:
         self._latest_block = latest_block
         self._stop = stop
@@ -187,11 +212,66 @@ class AudioScope:
         spectrum_axes.set_ylabel("Level (dBFS)")
         spectrum_axes.grid(True, alpha=0.3)
 
-        self._figure.tight_layout()
+        self._figure.tight_layout(rect=PLOT_AREA_RECT)
+        self._build_tuning_slider(station_mhz, on_tune)
 
         self._timer = self._figure.canvas.new_timer(interval=REDRAW_INTERVAL_MS)
         self._timer.add_callback(self._redraw_if_new_audio)
         self._figure.canvas.mpl_connect("close_event", self._on_window_closed)
+
+    def _build_tuning_slider(self, station_mhz: float, on_tune) -> None:
+        """A 100 kHz-step slider across the FM band, plus arrow-key tuning.
+
+        The label follows the handle while dragging, but the receiver is only
+        asked to retune when the drag ends: retuning on every intermediate
+        value would thrash the tuner across the whole band on one sweep.
+        Arrow keys are a single step, so they apply immediately.
+        """
+        self._on_tune = on_tune
+        if on_tune is None:
+            self._slider = None
+            return
+
+        slider_axes = self._figure.add_axes(SLIDER_AXES_RECT)
+        self._slider = Slider(
+            slider_axes,
+            "Station",
+            FM_BAND_MIN_TICK,
+            FM_BAND_MAX_TICK,
+            valinit=station_mhz_to_tick(station_mhz),
+            valstep=1,  # whole 100 kHz ticks
+        )
+        self._applied_tick = int(self._slider.val)
+        self._show_station(self._applied_tick)
+
+        self._slider.on_changed(lambda tick: self._show_station(int(tick)))
+        self._figure.canvas.mpl_connect("button_release_event", self._on_mouse_release)
+        self._figure.canvas.mpl_connect("key_press_event", self._on_key_press)
+
+    def _show_station(self, tick: int) -> None:
+        """Update the readout only -- this runs on every drag event."""
+        self._slider.valtext.set_text(f"{tick_to_station_mhz(tick):.1f} MHz")
+
+    def _apply_station(self) -> None:
+        """Hand the selected station to whoever owns the SDR."""
+        tick = int(self._slider.val)
+        if tick == self._applied_tick:
+            return  # the handle came back to where it started
+        self._applied_tick = tick
+        self._on_tune(tick_to_station_mhz(tick))
+
+    def _on_mouse_release(self, _event) -> None:
+        if self._slider is not None:
+            self._apply_station()
+
+    def _on_key_press(self, event) -> None:
+        if self._slider is None or event.key not in ("left", "right"):
+            return
+        step = 1 if event.key == "right" else -1
+        target = int(self._slider.val) + step
+        if FM_BAND_MIN_TICK <= target <= FM_BAND_MAX_TICK:
+            self._slider.set_val(target)  # fires on_changed -> label
+            self._apply_station()  # one step, so tune straight away
 
     def _redraw_if_new_audio(self) -> None:
         if self._stop.requested:

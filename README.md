@@ -40,7 +40,8 @@ python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 ```
 
-Listen live, with a window showing the waveform and spectrum of what you hear:
+Listen live, with a window showing the waveform and spectrum of what you hear,
+plus a slider to tune across the FM band:
 
 ```bash
 .venv/bin/python3 play_fm.py --station 88.2 --scope
