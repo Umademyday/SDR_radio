@@ -49,6 +49,17 @@ A broadcast frequency, held as whole Hz. Never a float in megahertz once it has
 left the command line.
 _Avoid_: channel, frequency (alone)
 
+**Tick**:
+One position on the 100 kHz raster broadcast FM is allocated on, counted from
+zero -- 882 is 88.2 MHz. The slider's unit, because integers cannot drift.
+_Avoid_: step, notch, slider value
+
+**Band**:
+The 87.5-108.0 MHz range this receiver is built for. A Station outside it is
+refused: the sample rate, deviation limit and de-emphasis all assume broadcast
+FM.
+_Avoid_: range, spectrum
+
 **Block**:
 One fixed-size batch of samples, the unit the live receiver works in. Its size is
 a receiver constraint, not a hardware one: it has to keep every decimator in

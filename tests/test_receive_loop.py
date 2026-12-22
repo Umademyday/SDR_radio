@@ -22,9 +22,10 @@ from play_fm import (
     require_valid_block_size,
     retune,
 )
+from tuning import Station
 
-STATION_HZ = 88_200_000
-OTHER_STATION_HZ = 101_300_000
+STATION = Station.from_mhz(88.2)
+OTHER_STATION = Station.from_mhz(101.3)
 
 
 def run_loop(source, sink, seconds=None, tune=None, on_audio_block=None) -> FmReceiver:
@@ -35,7 +36,7 @@ def run_loop(source, sink, seconds=None, tune=None, on_audio_block=None) -> FmRe
         receiver,
         seconds,
         StopRequest(),
-        tune if tune is not None else TuneRequest(STATION_HZ),
+        tune if tune is not None else TuneRequest(STATION),
         on_audio_block,
     )
     return receiver
@@ -91,7 +92,7 @@ def test_a_stop_request_ends_the_loop_before_the_first_block(synthetic_blocks, b
     stop.request()
 
     receive_until_interrupted(
-        source, sink, FmReceiver(volume=0.7), None, stop, TuneRequest(STATION_HZ)
+        source, sink, FmReceiver(volume=0.7), None, stop, TuneRequest(STATION)
     )
 
     assert sink.blocks == []
@@ -127,16 +128,16 @@ def test_a_retune_tunes_then_discards_two_blocks_then_resets_the_receiver(
 
     receiver.reset = spy_on_reset  # type: ignore[method-assign]
 
-    tune = TuneRequest(STATION_HZ)
-    tune.request(OTHER_STATION_HZ)
+    tune = TuneRequest(STATION)
+    tune.request(OTHER_STATION)
     receive_until_interrupted(
         source, RecordingSink(), receiver, None, StopRequest(), tune
     )
 
-    assert source.tuned_to == [OTHER_STATION_HZ]
+    assert source.tuned_to == [OTHER_STATION.hz]  # hertz at the hardware edge
     assert source.reads_at_tune == [0]  # before any block was read
     assert reset_at_reads == [BLOCKS_DISCARDED_AFTER_RETUNE]  # after exactly two
-    assert tune.current_hz == OTHER_STATION_HZ
+    assert tune.current_station == OTHER_STATION
 
 
 def test_a_retune_is_refused_by_name_when_the_source_has_no_tuner(
@@ -145,7 +146,7 @@ def test_a_retune_is_refused_by_name_when_the_source_has_no_tuner(
     source = ScriptedSource(synthetic_blocks, block_bytes)
 
     with pytest.raises(TypeError, match="ScriptedSource cannot retune"):
-        retune(source, FmReceiver(volume=0.7), OTHER_STATION_HZ)
+        retune(source, FmReceiver(volume=0.7), OTHER_STATION)
 
 
 def test_the_shipped_block_size_keeps_both_decimators_in_phase() -> None:
