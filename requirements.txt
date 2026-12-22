@@ -14,8 +14,15 @@ scipy==1.18.1
 # instead of failing if it is absent.
 matplotlib==3.11.2
 
+# --- development only ---
+# Not needed to run the receiver; needed to test it.  The suite runs with no
+# dongle and no audio device, against the IqSource / AudioSink seam.
+pytest==9.2.0
+mypy==2.5.0
+scipy-stubs==1.18.1.1
+
 # --- deliberately NOT a dependency ---
 # pyrtlsdr: unusable with librtlsdr 2.0+.  It binds rtlsdr_set_dithering at
 # import time, a symbol only the older keenerd fork exports, so importing it
-# raises AttributeError.  The dongle is driven through the `rtl_sdr` command
-# instead -- see the note in play_fm.open_dongle_stream.
+# raises AttributeError.  The dongle is driven through the `rtl_tcp` command
+# instead -- see the note on RtlTcpDongle in radio_io.py.
