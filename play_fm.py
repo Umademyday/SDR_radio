@@ -94,6 +94,13 @@ READ_BLOCK_SAMPLES = 73_728
 READ_BLOCK_SAMPLE_MULTIPLE = 4_608  # lcm(512 for librtlsdr, 36 for the decimators)
 BLOCK_DURATION_S = READ_BLOCK_SAMPLES / CAPTURE_SAMPLE_RATE_HZ  # ~41 ms
 
+# How much audio one block becomes, after both decimations. 2,048 at the shipped
+# block size, which is what the oscilloscope's trigger needs enough of: it is
+# checked against the scope's window by `audio_scope.require_triggerable_block`.
+AUDIO_SAMPLES_PER_BLOCK = READ_BLOCK_SAMPLES // (
+    BASEBAND_DECIMATION_FACTOR * AUDIO_DECIMATION_FACTOR
+)
+
 # Blocks now arrive too fast to print one status line each.
 PROGRESS_INTERVAL_S = 0.5
 
@@ -504,6 +511,7 @@ def run_with_scope(
     # here, through the same function the --station flag uses.
     AudioScope(
         LIVE_AUDIO_SAMPLE_RATE_HZ,
+        AUDIO_SAMPLES_PER_BLOCK,
         station,
         latest_block,
         stop,

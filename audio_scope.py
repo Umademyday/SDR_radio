@@ -78,6 +78,36 @@ def window_sample_count(sample_rate_hz: int) -> int:
     return int(round(SCOPE_WINDOW_S * sample_rate_hz))
 
 
+def minimum_block_samples(sample_count: int) -> int:
+    """How much audio the trigger needs to find a start point: two windows.
+
+    One window of candidate start positions, plus one window to draw from
+    whichever of them is chosen.
+    """
+    return 2 * sample_count
+
+
+def require_triggerable_block(audio_block_samples: int, sample_count: int) -> None:
+    """Refuse a block the trigger cannot work with, before a window is opened.
+
+    The receiver's block size and this module's window are set independently --
+    `audio_scope` cannot even see `play_fm.READ_BLOCK_SAMPLES` without creating
+    an import cycle -- so the relationship between them lived only in a comment
+    in each file. At the shipped sizes the margin is 48 samples: a block carries
+    2,048 audio samples and the trigger needs 2,000. One step down the block
+    grid is 1,920, which is under the minimum, and the only symptom used to be
+    that the trace started sliding sideways again.
+    """
+    minimum = minimum_block_samples(sample_count)
+    if audio_block_samples < minimum:
+        raise ValueError(
+            f"{audio_block_samples} audio samples per block is too few for a "
+            f"{sample_count}-sample ({SCOPE_WINDOW_S * 1000:.0f} ms) scope window: "
+            f"the trigger needs at least {minimum}. Raise READ_BLOCK_SAMPLES "
+            "(in multiples of 4608) or shorten SCOPE_WINDOW_S."
+        )
+
+
 def latest_window(audio_pcm16: np.ndarray, sample_count: int) -> np.ndarray:
     """The newest `sample_count` samples, normalised to a fixed -1..+1 scale.
 
@@ -103,11 +133,24 @@ def triggered_window(audio_pcm16: np.ndarray, sample_count: int) -> np.ndarray:
     drawing at a consistent point in the signal.
 
     The newest crossing that still leaves a full window is chosen, so the
-    display stays as fresh as possible. Silence has no crossings; then this
-    falls back to simply showing the newest samples.
+    display stays as fresh as possible.
+
+    Two things can go wrong here and only one of them is acceptable:
+
+    * **No rising crossing at all** is ordinary -- that is what silence looks
+      like -- so the newest samples are shown instead.
+    * **A block too short to hold two windows** is a programming error, and it
+      used to take the same silent fallback. That made a mis-sized block look
+      exactly like quiet audio: the trigger simply stopped working and the
+      trace went back to sliding sideways, with nothing said. It now raises.
     """
-    if audio_pcm16.size < 2 * sample_count:
-        return latest_window(audio_pcm16, sample_count)
+    if audio_pcm16.size < minimum_block_samples(sample_count):
+        raise ValueError(
+            f"a {audio_pcm16.size}-sample block cannot be triggered against a "
+            f"{sample_count}-sample window: the trigger needs "
+            f"{minimum_block_samples(sample_count)} samples, one window to search "
+            "and one to draw."
+        )
 
     recent = audio_pcm16[-2 * sample_count:]
     candidate_starts = recent[: sample_count + 1]
@@ -157,6 +200,7 @@ class AudioScope:
     def __init__(
         self,
         sample_rate_hz: int,
+        audio_block_samples: int,
         station: Station,
         latest_block: LatestAudioBlock,
         stop,
@@ -165,6 +209,7 @@ class AudioScope:
         self._latest_block = latest_block
         self._stop = stop
         self._sample_count = window_sample_count(sample_rate_hz)
+        require_triggerable_block(audio_block_samples, self._sample_count)
         time_axis_ms = np.arange(self._sample_count) / sample_rate_hz * 1000.0
 
         # The spectrum needs more samples than one block carries, so the two
