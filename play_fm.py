@@ -4,8 +4,12 @@
 Same signal chain as decode_fm.py, but fed by the RTL-SDR Blog V4 in real time
 and piped to the Mac's speakers through sox's `play`.
 
-Samples arrive from the `rtl_sdr` command as raw CU8 bytes -- byte for byte the
-same format decode_fm.py reads from a file -- so both paths share one reader.
+Samples arrive as raw CU8 bytes -- byte for byte the same format decode_fm.py
+reads from a file -- so both paths share one reader. Where those bytes come
+from, and where the finished audio goes, is not this file's business: both ends
+are handed in as an `IqSource` and an `AudioSink` from `radio_io`, which is what
+lets the whole loop be driven from a recorded or synthetic capture with no
+dongle present.
 
     python play_fm.py                 # Radio Nacional, 88.2 MHz
     python play_fm.py --station 101.3
@@ -29,12 +33,8 @@ from __future__ import annotations
 
 import argparse
 import math
-import socket
-import struct
-import subprocess
 import sys
 import threading
-import time
 
 # The stdlib module is named `signal` and so is scipy's DSP module, which this
 # file leans on heavily. Importing the handful of process-signal names directly
@@ -44,13 +44,13 @@ from signal import SIG_DFL, SIGINT, SIGTERM, signal as install_signal_handler
 from typing import Callable
 
 import numpy as np
+import numpy.typing as npt
 from scipy import signal
 
 # The radio itself lives in fm_dsp, shared with the offline decoder.
 from fm_dsp import (
     BASEBAND_DECIMATION_FACTOR,
     BASEBAND_SAMPLE_RATE_HZ,
-    BYTES_PER_COMPLEX_SAMPLE,
     CAPTURE_SAMPLE_RATE_HZ,
     INT16_MAX,
     cu8_bytes_to_iq,
@@ -60,14 +60,14 @@ from fm_dsp import (
     discriminate_fm_to_hz,
 )
 
-# rtl_tcp control protocol: a one-byte command followed by a big-endian uint32.
-RTL_TCP_SET_FREQUENCY = 0x01
-RTL_TCP_SET_SAMPLE_RATE = 0x02
-RTL_TCP_SET_GAIN_MODE = 0x03  # 0 = let the tuner decide, 1 = manual
-RTL_TCP_SET_GAIN = 0x04  # tenths of a dB
-RTL_TCP_HEADER_BYTES = 12  # "RTL0", tuner type, gain count
-RTL_TCP_STARTUP_TIMEOUT_S = 15.0
-TENTHS_OF_A_DB = 10
+# The dongle, the speakers and the protocols they satisfy live in radio_io.
+from radio_io import (
+    AudioSink,
+    IqSource,
+    RtlTcpDongle,
+    SoxAudioSink,
+    TunableIqSource,
+)
 
 # Samples already in flight when a retune is sent still belong to the old
 # station. Two blocks is enough to flush them and let the PLL settle.
@@ -88,6 +88,7 @@ LIVE_AUDIO_SAMPLE_RATE_HZ = BASEBAND_SAMPLE_RATE_HZ // AUDIO_DECIMATION_FACTOR  
 # It is deliberately 2048 audio samples, exactly twice the 20 ms the scope
 # shows, which gives the trigger a full window of candidate start points.
 READ_BLOCK_SAMPLES = 73_728
+READ_BLOCK_SAMPLE_MULTIPLE = 4_608  # lcm(512 for librtlsdr, 36 for the decimators)
 BLOCK_DURATION_S = READ_BLOCK_SAMPLES / CAPTURE_SAMPLE_RATE_HZ  # ~41 ms
 
 # Blocks now arrive too fast to print one status line each.
@@ -99,8 +100,22 @@ DC_BLOCKER_POLE = 0.999  # high-pass corner at about 8 Hz at 50 kS/s
 # overshoots the nominal 75 kHz deviation, and sox's resampler needs headroom
 # or it reports `rate clipped N samples`.
 DEFAULT_VOLUME = 0.7
-SHUTDOWN_GRACE_S = 2.0  # how long a child gets to exit before it is killed
 SCOPE_JOIN_TIMEOUT_S = 10.0  # long enough for both children to be reaped
+
+
+def require_valid_block_size(block_samples: int) -> None:
+    """Refuse a block size that would break a decimator's phase.
+
+    Checked once, where the sources are built, rather than trusted to a comment:
+    `PolyphaseDecimator` can only hold its phase when the block is a multiple of
+    the decimation factor, and librtlsdr wants a multiple of 512.
+    """
+    if block_samples % READ_BLOCK_SAMPLE_MULTIPLE != 0:
+        raise ValueError(
+            f"block size {block_samples:,} must be a multiple of "
+            f"{READ_BLOCK_SAMPLE_MULTIPLE:,} (512 for librtlsdr, 36 for the "
+            "decimators) or the decimation phase slips between blocks."
+        )
 
 
 def station_hz_from_mhz(station_mhz: float) -> int:
@@ -196,7 +211,7 @@ class PolyphaseDecimator:
     outputs they are responsible for.
     """
 
-    def __init__(self, taps: np.ndarray, factor: int, dtype: np.dtype) -> None:
+    def __init__(self, taps: np.ndarray, factor: int, dtype: npt.DTypeLike) -> None:
         if (taps.size - 1) % factor != 0:
             raise ValueError(
                 f"{taps.size}-tap filter cannot hold decimation phase for factor {factor}: "
@@ -308,143 +323,25 @@ class FmReceiver:
         return (np.clip(normalised, -1.0, 1.0) * INT16_MAX).astype(np.int16)
 
 
-def open_speakers() -> subprocess.Popen:
-    """Start sox's `play` reading raw mono 16-bit PCM from its stdin."""
-    command = [
-        "play", "-q",
-        "-t", "raw",
-        "-r", str(LIVE_AUDIO_SAMPLE_RATE_HZ),
-        "-e", "signed",
-        "-b", "16",
-        "-c", "1",
-        "-",
-    ]
-    try:
-        return subprocess.Popen(command, stdin=subprocess.PIPE)
-    except FileNotFoundError:
-        raise SystemExit(
-            "error: `play` not found. Install sox with:  brew install sox"
-        )
-
-
-def _free_tcp_port() -> int:
-    """Ask the OS for an unused port, so two receivers can run side by side."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
-class RtlTcpDongle:
-    """The SDR, driven through `rtl_tcp` so it can be retuned while streaming.
-
-    `rtl_sdr` takes its frequency on the command line and cannot be retuned:
-    changing station would mean killing the process and reopening the device,
-    which drops the stream every time the slider moves. `rtl_tcp` serves the
-    same CU8 bytes over a socket *and* accepts control commands, so the device
-    stays open from the first tune to shutdown.
-
-    (pyrtlsdr would be the obvious alternative and still cannot be used: it
-    binds rtlsdr_set_dithering at import, which V4-aware librtlsdr 2.0+ does
-    not export.)
-
-    The bytes on the socket are the same CU8 that `decode_fm.py` reads from a
-    file, so the reader is still shared.
-    """
-
-    def __init__(self, station_hz: int, gain_db: float | str) -> None:
-        self._port = _free_tcp_port()
-        command = [
-            "rtl_tcp",
-            "-a", "127.0.0.1",
-            "-p", str(self._port),
-            "-f", str(int(station_hz)),
-            "-s", str(int(CAPTURE_SAMPLE_RATE_HZ)),
-        ]
-        try:
-            self._server = subprocess.Popen(command)
-        except FileNotFoundError:
-            raise SystemExit(
-                "error: `rtl_tcp` not found. Install it with:  brew install librtlsdr"
-            )
-
-        self._socket = self._connect()
-        self.stream = self._socket.makefile("rb")
-        self._apply_gain(gain_db)
-
-    def _connect(self) -> socket.socket:
-        """Wait for the server to claim the dongle, then connect."""
-        deadline = time.monotonic() + RTL_TCP_STARTUP_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._server.poll() is not None:
-                raise SystemExit(
-                    "error: rtl_tcp exited before it could serve the dongle. "
-                    "Is it plugged in, and is nothing else (Gqrx, rtl_fm) using it?"
-                )
-            try:
-                connection = socket.create_connection(("127.0.0.1", self._port), timeout=5)
-            except (ConnectionRefusedError, OSError):
-                time.sleep(0.2)
-                continue
-            connection.recv(RTL_TCP_HEADER_BYTES)  # "RTL0", tuner type, gain count
-            return connection
-        self._server.terminate()
-        raise SystemExit("error: rtl_tcp did not start within "
-                         f"{RTL_TCP_STARTUP_TIMEOUT_S:.0f}s.")
-
-    def _send(self, command: int, value: int) -> None:
-        self._socket.sendall(struct.pack(">BI", command, value & 0xFFFFFFFF))
-
-    def _apply_gain(self, gain_db: float | str) -> None:
-        if gain_db == "auto":
-            self._send(RTL_TCP_SET_GAIN_MODE, 0)
-            return
-        self._send(RTL_TCP_SET_GAIN_MODE, 1)
-        self._send(RTL_TCP_SET_GAIN, int(round(float(gain_db) * TENTHS_OF_A_DB)))
-
-    def tune_to(self, station_hz: int) -> None:
-        """Retune without reopening the device. Safe only between I/Q blocks."""
-        self._send(RTL_TCP_SET_FREQUENCY, int(station_hz))
-
-    def close(self) -> None:
-        """Drop the connection first, so a blocked server write cannot hang us."""
-        for closeable in (self.stream, self._socket):
-            try:
-                closeable.close()
-            except OSError:
-                pass
-        self._server.terminate()
-        try:
-            self._server.wait(timeout=SHUTDOWN_GRACE_S)
-        except subprocess.TimeoutExpired:
-            self._server.kill()
-            self._server.wait()
-
-
-def read_exactly(stream, byte_count: int) -> bytes:
-    """Read a whole block, since a pipe is free to hand back short reads."""
-    chunks: list[bytes] = []
-    remaining = byte_count
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            break  # rtl_sdr exited
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def retune(
-    dongle: RtlTcpDongle, receiver: FmReceiver, station_hz: int, block_bytes: int
-) -> None:
+def retune(source: IqSource, receiver: FmReceiver, station_hz: int) -> None:
     """Move to a new station between blocks, leaving nothing of the old one.
 
     The device, the audio stream and the scope window all stay open; only the
     tuner moves. Samples already in flight were captured on the old frequency,
     so they are read and dropped rather than played.
+
+    A recorded capture has no tuner, and silently doing nothing here would drop
+    82 ms of its audio for no reason -- so a source that cannot tune is refused
+    by name rather than left to raise `AttributeError` from inside the loop.
     """
-    dongle.tune_to(station_hz)
+    if not isinstance(source, TunableIqSource):
+        raise TypeError(
+            f"{type(source).__name__} cannot retune: it satisfies IqSource but "
+            "not TunableIqSource, so no station change can be applied to it."
+        )
+    source.tune_to(station_hz)
     for _ in range(BLOCKS_DISCARDED_AFTER_RETUNE):
-        read_exactly(dongle.stream, block_bytes)
+        source.read_block()
     receiver.reset()
 
 
@@ -463,66 +360,53 @@ def report_progress(
 
 
 def receive_until_interrupted(
-    station_hz: float,
-    gain_db: float | str,
+    source: IqSource,
+    sink: AudioSink,
     receiver: FmReceiver,
     seconds: float | None,
     stop: StopRequest,
+    tune: TuneRequest,
     on_audio_block: Callable[[np.ndarray], None] | None = None,
-    tune: TuneRequest | None = None,
 ) -> None:
-    """Pump blocks from the dongle to the speakers until Ctrl-C or the time limit.
+    """Pump blocks from `source` to `sink` until Ctrl-C or the time limit.
+
+    Neither end is opened here: `main` builds them and hands them in, which is
+    what lets the whole loop run against a recorded capture with no dongle and
+    no audio device. The loop does close them, though -- see `shut_down`: it is
+    the only thing that knows when the stream ended.
 
     `on_audio_block` receives the very same PCM array that was just played, so
     the oscilloscope shows exactly what is audible and each block is decoded
     only once. It must return quickly: it runs in the audio path.
     """
-    dongle = RtlTcpDongle(station_hz, gain_db)
-    speakers = open_speakers()
     console_overwrites = sys.stdout.isatty()
-    block_bytes = READ_BLOCK_SAMPLES * BYTES_PER_COMPLEX_SAMPLE
     blocks_to_play = None if seconds is None else math.ceil(seconds / BLOCK_DURATION_S)
     blocks_played = 0
     next_report_s = 0.0
-
-    print(
-        f"tuned to {station_hz / 1e6:.1f} MHz, gain {gain_db} dB, "
-        f"{CAPTURE_SAMPLE_RATE_HZ / 1e6:.1f} MS/s -> "
-        f"{LIVE_AUDIO_SAMPLE_RATE_HZ:,} Hz audio"
-    )
-    print(
-        "Ctrl-C to stop"
-        + ("" if console_overwrites else " (in PyCharm: the Stop button, or enable "
-           "'Emulate terminal in output console' in the run configuration)")
-        + ".\n"
-    )
 
     try:
         while not stop.requested and (
             blocks_to_play is None or blocks_played < blocks_to_play
         ):
-            requested_hz = tune.take() if tune is not None else None
+            requested_hz = tune.take()
             if requested_hz is not None:
-                retune(dongle, receiver, requested_hz, block_bytes)
+                retune(source, receiver, requested_hz)
 
-            raw_block = read_exactly(dongle.stream, block_bytes)
-            if len(raw_block) < block_bytes:
-                print("\nthe dongle stopped sending samples.", file=sys.stderr)
+            raw_block = source.read_block()
+            if len(raw_block) < source.block_bytes:
+                print("\nthe I/Q source stopped sending samples.", file=sys.stderr)
                 break
 
             iq_block = cu8_bytes_to_iq(np.frombuffer(raw_block, dtype=np.uint8))
             audio_pcm16 = receiver.process(iq_block)
-            speakers.stdin.write(audio_pcm16.tobytes())
+            sink.write(audio_pcm16)
             if on_audio_block is not None:
                 on_audio_block(audio_pcm16)
             blocks_played += 1
             elapsed_s = blocks_played * BLOCK_DURATION_S
             if elapsed_s >= next_report_s:
                 report_progress(
-                    receiver,
-                    tune.current_hz if tune is not None else int(station_hz),
-                    elapsed_s,
-                    console_overwrites,
+                    receiver, tune.current_hz, elapsed_s, console_overwrites
                 )
                 next_report_s = elapsed_s + PROGRESS_INTERVAL_S
     except KeyboardInterrupt:  # Ctrl-C before the handlers were installed
@@ -531,32 +415,21 @@ def receive_until_interrupted(
         print("\nerror: the audio player exited.", file=sys.stderr)
     finally:
         print("\nstopping...")
-        shut_down(dongle, speakers)
+        shut_down(source, sink)
         print("stopped.")
 
 
-def shut_down(dongle: RtlTcpDongle, speakers: subprocess.Popen) -> None:
-    """Stop both child processes without deadlocking on a stalled stream.
+def shut_down(source: IqSource, sink: AudioSink) -> None:
+    """Stop both ends in the order that cannot deadlock.
 
-    `rtl_tcp` can be parked inside a write to a socket nobody is draining any
-    more, where a polite SIGTERM may never be acted on. `RtlTcpDongle.close()`
-    drops the connection first to break that write, then terminates and finally
-    kills the server. `play` gets its stdin closed so it can drain what it
-    already holds.
+    The order is the whole content of this function, and it was learned from a
+    real hang: `rtl_tcp` can be parked inside a write to a socket nobody is
+    draining any more, where a polite SIGTERM never gets acted on. Closing the
+    source first drops that connection and breaks the write; only then is there
+    any point closing the sink, which lets `play` drain what it already holds.
     """
-    dongle.close()
-
-    if speakers.stdin:
-        try:
-            speakers.stdin.close()  # lets `play` drain what is already buffered
-        except BrokenPipeError:
-            pass
-
-    try:
-        speakers.wait(timeout=SHUTDOWN_GRACE_S)
-    except subprocess.TimeoutExpired:
-        speakers.kill()
-        speakers.wait()
+    source.close()
+    sink.close()
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -586,12 +459,31 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def scope_unavailable_message() -> str | None:
+    """None when `--scope` can run, otherwise the install hint to print.
+
+    Checked in `main` *before* the dongle is opened. Importing matplotlib
+    afterwards and failing would leave `rtl_tcp` holding the device with nothing
+    left to close it.
+    """
+    try:
+        import audio_scope  # noqa: F401  (imported for availability, used below)
+    except ImportError as error:
+        return (
+            f"error: --scope needs matplotlib ({error}).\n"
+            "    .venv/bin/python3 -m pip install matplotlib"
+        )
+    return None
+
+
 def run_with_scope(
-    station_hz: int,
-    gain_db: float | str,
+    source: IqSource,
+    sink: AudioSink,
     receiver: FmReceiver,
     seconds: float | None,
     stop: StopRequest,
+    tune: TuneRequest,
+    station_mhz: float,
 ) -> int:
     """Play on a worker thread while the oscilloscope owns the main thread.
 
@@ -600,24 +492,16 @@ def run_with_scope(
     CLI: the receiver moves to a background thread and hands finished audio
     blocks over through a single slot.
     """
-    try:
-        from audio_scope import AudioScope, LatestAudioBlock
-    except ImportError as error:
-        print(
-            f"error: --scope needs matplotlib ({error}).\n"
-            "    .venv/bin/python3 -m pip install matplotlib",
-            file=sys.stderr,
-        )
-        return 2
+    # Free: `scope_unavailable_message` already imported this successfully in
+    # `main`, before any hardware was opened.
+    from audio_scope import AudioScope, LatestAudioBlock
 
     latest_block = LatestAudioBlock()
-    tune = TuneRequest(station_hz)
 
     def pump_audio() -> None:
         try:
             receive_until_interrupted(
-                station_hz, gain_db, receiver, seconds, stop,
-                latest_block.publish, tune,
+                source, sink, receiver, seconds, stop, tune, latest_block.publish
             )
         finally:
             stop.request()  # closes the window if playback ended on its own
@@ -629,28 +513,57 @@ def run_with_scope(
     # here, through the same function the --station flag uses.
     AudioScope(
         LIVE_AUDIO_SAMPLE_RATE_HZ,
-        station_hz / 1e6,
+        station_mhz,
         latest_block,
         stop,
-        on_tune=lambda station_mhz: tune.request(station_hz_from_mhz(station_mhz)),
+        on_tune=lambda tuned_mhz: tune.request(station_hz_from_mhz(tuned_mhz)),
     ).run()
     receiver_thread.join(timeout=SCOPE_JOIN_TIMEOUT_S)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Compose the receiver: this is the only place the hardware is opened."""
     arguments = parse_arguments(argv)
     gain_db = "auto" if str(arguments.gain).lower() == "auto" else float(arguments.gain)
     station_hz = station_hz_from_mhz(arguments.station)
+    require_valid_block_size(READ_BLOCK_SAMPLES)
+
+    if arguments.scope:
+        unavailable = scope_unavailable_message()
+        if unavailable is not None:
+            print(unavailable, file=sys.stderr)
+            return 2
 
     receiver = FmReceiver(volume=arguments.volume)
     stop = StopRequest()
     stop.install_handlers()  # here, because this is the main thread
+    # Always created, with or without a GUI: it is the one place that knows
+    # which station is playing, which is what the status line reports.
+    tune = TuneRequest(station_hz)
+
+    console_overwrites = sys.stdout.isatty()
+    print(
+        f"tuned to {arguments.station:.1f} MHz, gain {gain_db} dB, "
+        f"{CAPTURE_SAMPLE_RATE_HZ / 1e6:.1f} MS/s -> "
+        f"{LIVE_AUDIO_SAMPLE_RATE_HZ:,} Hz audio"
+    )
+    print(
+        "Ctrl-C to stop"
+        + ("" if console_overwrites else " (in PyCharm: the Stop button, or enable "
+           "'Emulate terminal in output console' in the run configuration)")
+        + ".\n"
+    )
+
+    source = RtlTcpDongle(station_hz, gain_db, READ_BLOCK_SAMPLES)
+    sink = SoxAudioSink(LIVE_AUDIO_SAMPLE_RATE_HZ)
 
     if arguments.scope:
-        return run_with_scope(station_hz, gain_db, receiver, arguments.seconds, stop)
+        return run_with_scope(
+            source, sink, receiver, arguments.seconds, stop, tune, arguments.station
+        )
 
-    receive_until_interrupted(station_hz, gain_db, receiver, arguments.seconds, stop)
+    receive_until_interrupted(source, sink, receiver, arguments.seconds, stop, tune)
     return 0
 
 

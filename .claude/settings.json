@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ioreg -p IOUSB -l -w 0 2>/dev/null | grep -q \"Blog V4\" || printf \"%s\" \"{\\\"systemMessage\\\":\\\"RTL-SDR Blog V4 is NOT on the USB bus. The live receiver (play_fm.py) and rtl_tcp/rtl_test will fail until it is reconnected - reseat the dongle, ideally straight into the MacBook rather than the USB hub. Offline decoding (decode_fm.py on an existing .cu8 capture) still works.\\\",\\\"hookSpecificOutput\\\":{\\\"hookEventName\\\":\\\"SessionStart\\\",\\\"additionalContext\\\":\\\"The RTL-SDR Blog V4 is not connected (absent from the USB bus). Anything needing the dongle - play_fm.py, rtl_tcp, rtl_sdr, rtl_test - will fail until the user reseats it. Tell the user before attempting live radio work. decode_fm.py on an existing capture file is unaffected.\\\"}}\"",
+            "timeout": 10,
+            "statusMessage": "Checking for the RTL-SDR dongle..."
+          }
+        ]
+      }
+    ]
+  }
+}
