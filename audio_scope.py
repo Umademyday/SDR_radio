@@ -24,7 +24,7 @@ from matplotlib.widgets import Slider
 from typing import Callable
 
 from fm_dsp import INT16_MAX
-from tuning import Station, max_tick, min_tick
+from tuning import Station, TuningDial, max_tick, min_tick
 
 SCOPE_WINDOW_S = 0.020  # 20 ms on screen; 1,000 samples at the current 50 kS/s
 REDRAW_INTERVAL_MS = 40  # the receiver produces a block every ~41 ms
@@ -264,8 +264,12 @@ class AudioScope:
         asked to retune when the drag ends: retuning on every intermediate
         value would thrash the tuner across the whole band on one sweep.
         Arrow keys are a single step, so they apply immediately.
+
+        Which station that actually amounts to is `TuningDial`'s decision, not
+        this module's -- everything here is widget wiring.
         """
         self._on_tune = on_tune
+        self._dial = TuningDial(station)
         if on_tune is None:
             self._slider = None
             return
@@ -279,8 +283,7 @@ class AudioScope:
             valinit=station.tick,
             valstep=1,  # whole 100 kHz ticks
         )
-        self._applied_tick = int(self._slider.val)
-        self._show_station(self._applied_tick)
+        self._show_station(self._dial.applied.tick)
 
         self._slider.on_changed(lambda tick: self._show_station(int(tick)))
         self._figure.canvas.mpl_connect("button_release_event", self._on_mouse_release)
@@ -291,32 +294,24 @@ class AudioScope:
         if self._slider is not None:
             self._slider.valtext.set_text(Station.from_tick(tick).label)
 
-    def _apply_station(self) -> None:
-        """Hand the selected station to whoever owns the SDR."""
-        if self._slider is None or self._on_tune is None:
-            return
-        tick = int(self._slider.val)
-        if tick == self._applied_tick:
-            return  # the handle came back to where it started
-        self._applied_tick = tick
-        self._on_tune(Station.from_tick(tick))
+    def _hand_over(self, station: Station | None) -> None:
+        """Pass a station to whoever owns the SDR. `None` means nothing to do."""
+        if station is not None and self._on_tune is not None:
+            self._on_tune(station)
 
     def _on_mouse_release(self, _event) -> None:
-        self._apply_station()
+        if self._slider is not None:
+            self._hand_over(self._dial.select(int(self._slider.val)))
 
     def _on_key_press(self, event) -> None:
-        """One raster step per key press, applied immediately.
-
-        `Station.stepped` clamps at the band edges, so a press at 108.0 MHz
-        lands on the same tick and `_apply_station` suppresses it -- no bounds
-        check needed here.
-        """
+        """One raster step per key press, applied immediately."""
         if self._slider is None or event.key not in ("left", "right"):
             return
         steps = 1 if event.key == "right" else -1
-        stepped = Station.from_tick(int(self._slider.val)).stepped(steps)
-        self._slider.set_val(stepped.tick)  # fires on_changed -> label
-        self._apply_station()  # one step, so tune straight away
+        station = self._dial.step(int(self._slider.val), steps)
+        if station is not None:
+            self._slider.set_val(station.tick)  # fires on_changed -> label
+        self._hand_over(station)
 
     def _redraw_if_new_audio(self) -> None:
         if self._stop.requested:

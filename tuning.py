@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""A broadcast-FM station: the one place a frequency changes representation.
+"""A broadcast-FM station: which one is tuned, and how it is written down.
+
+Two things live here. `Station` is the one place a frequency changes
+representation. `TuningDial` is the policy for choosing one -- what the slider
+does, with no slider in it.
+
 
 A station gets written three ways in this project -- as megahertz on the command
 line, as a position on the tuning slider, and as whole hertz on the wire to the
@@ -117,3 +122,48 @@ def min_tick() -> int:
 def max_tick() -> int:
     """Highest slider position in the band (1080 = 108.0 MHz)."""
     return FM_BAND_MAX_HZ // TUNING_STEP_HZ
+
+
+class TuningDial:
+    """Which station is tuned, and whether a new selection warrants a retune.
+
+    This is the tuning slider's behaviour with the widget taken out. It used to
+    sit inside `AudioScope`, below a `pyplot.subplots()` call, so none of it
+    could be asserted without opening a real window -- and it is exactly where a
+    retune bug would live. The conversion functions above are pure and easy to
+    check; this is the part with state in it.
+
+    The widget remains the source of truth for where the handle *is*. The dial
+    only knows what is currently *tuned*, and every method returns `None` to
+    mean "nothing to do" -- which is what keeps a pointless retune off the wire
+    when the handle is dragged away and back again. That matters more than it
+    looks: a retune discards two blocks and resets every filter in the chain.
+    """
+
+    def __init__(self, applied: Station) -> None:
+        self._applied = applied
+
+    @property
+    def applied(self) -> Station:
+        """The station currently playing."""
+        return self._applied
+
+    def select(self, tick: int) -> Station | None:
+        """A station chosen outright -- a drag that has just been released.
+
+        `None` when it is the station already playing.
+        """
+        station = Station.from_tick(tick)
+        if station == self._applied:
+            return None
+        self._applied = station
+        return station
+
+    def step(self, from_tick: int, steps: int) -> Station | None:
+        """One raster position from where the handle is -- an arrow key.
+
+        `Station.stepped` clamps at the band edges, so a press at either end
+        lands on the tick already applied and this returns `None`. No bounds
+        check is needed by the caller.
+        """
+        return self.select(Station.from_tick(from_tick).stepped(steps).tick)
