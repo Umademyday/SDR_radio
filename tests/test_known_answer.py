@@ -28,6 +28,7 @@ from play_fm import (
     receive_until_interrupted,
 )
 from radio_io import CaptureFileSource
+from tuning import Station
 
 EXPECTED_RMS_DEVIATION_HZ = SYNTHETIC_PEAK_DEVIATION_HZ / np.sqrt(2.0)
 DEVIATION_TOLERANCE_HZ = 500.0
@@ -47,7 +48,7 @@ def test_deviation_rms_is_the_peak_deviation_over_root_two(synthetic_blocks, blo
     receiver = FmReceiver(volume=0.7)
 
     receive_until_interrupted(
-        source, RecordingSink(), receiver, None, StopRequest(), TuneRequest(88_200_000)
+        source, RecordingSink(), receiver, None, StopRequest(), TuneRequest(Station.from_mhz(88.2))
     )
 
     assert abs(receiver.last_deviation_rms_hz - EXPECTED_RMS_DEVIATION_HZ) < DEVIATION_TOLERANCE_HZ
@@ -58,7 +59,7 @@ def test_the_recovered_audio_peaks_at_the_modulating_tone(synthetic_blocks, bloc
     source = ScriptedSource(synthetic_blocks, block_bytes)
 
     receive_until_interrupted(
-        source, sink, FmReceiver(volume=0.7), None, StopRequest(), TuneRequest(88_200_000)
+        source, sink, FmReceiver(volume=0.7), None, StopRequest(), TuneRequest(Station.from_mhz(88.2))
     )
 
     assert abs(dominant_audio_frequency_hz(sink.blocks) - SYNTHETIC_TONE_HZ) < PEAK_TOLERANCE_HZ
@@ -74,7 +75,7 @@ def test_the_whole_chain_runs_from_a_capture_file_with_no_hardware(
     )
 
     receive_until_interrupted(
-        source, sink, FmReceiver(volume=0.7), None, StopRequest(), TuneRequest(88_200_000)
+        source, sink, FmReceiver(volume=0.7), None, StopRequest(), TuneRequest(Station.from_mhz(88.2))
     )
 
     assert len(sink.blocks) == 3

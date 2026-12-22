@@ -60,6 +60,9 @@ from fm_dsp import (
     discriminate_fm_to_hz,
 )
 
+# A station in every representation it needs: MHz, slider tick, hertz.
+from tuning import Station, StationOutOfBandError
+
 # The dongle, the speakers and the protocols they satisfy live in radio_io.
 from radio_io import (
     AudioSink,
@@ -118,51 +121,39 @@ def require_valid_block_size(block_samples: int) -> None:
         )
 
 
-def station_hz_from_mhz(station_mhz: float) -> int:
-    """The one place a station in MHz becomes a hardware frequency in Hz.
-
-    Both the `--station` flag and the tuning slider come through here, so the
-    two can never disagree. `round` keeps it exact: 88.2 * 1e6 is 88200000.00000001
-    in binary floating point, and truncating that kind of value is how tuners
-    end up 1 Hz low.
-
-    There is no offset tuning in this receiver: the DSP assumes the wanted
-    station sits at 0 Hz after mixing, so the tuner is parked directly on it.
-    If an IF offset is ever added, it belongs here and nowhere else.
-    """
-    return int(round(station_mhz * 1_000_000))
-
-
 class TuneRequest:
     """A retune asked for by the GUI, applied by the receive loop.
 
     The slider runs on the GUI thread and must never touch the SDR directly;
-    it leaves an integer frequency here instead, and the receive loop picks it
-    up between blocks, where interrupting the stream is safe.
+    it leaves a `Station` here instead, and the receive loop picks it up between
+    blocks, where interrupting the stream is safe.
+
+    It doubles as the one place that knows which station is currently playing,
+    which is what the status line reports.
     """
 
-    def __init__(self, station_hz: int) -> None:
+    def __init__(self, station: Station) -> None:
         self._lock = threading.Lock()
-        self._pending: int | None = None
-        self._current_hz = int(station_hz)
+        self._pending: Station | None = None
+        self._current = station
 
-    def request(self, station_hz: int) -> None:
+    def request(self, station: Station) -> None:
         """Called from the GUI thread."""
         with self._lock:
-            self._pending = int(station_hz)
+            self._pending = station
 
-    def take(self) -> int | None:
+    def take(self) -> Station | None:
         """Called from the audio thread. Returns None when nothing was asked."""
         with self._lock:
             pending, self._pending = self._pending, None
             if pending is not None:
-                self._current_hz = pending
+                self._current = pending
         return pending
 
     @property
-    def current_hz(self) -> int:
+    def current_station(self) -> Station:
         with self._lock:
-            return self._current_hz
+            return self._current
 
 
 class StopRequest:
@@ -323,7 +314,7 @@ class FmReceiver:
         return (np.clip(normalised, -1.0, 1.0) * INT16_MAX).astype(np.int16)
 
 
-def retune(source: IqSource, receiver: FmReceiver, station_hz: int) -> None:
+def retune(source: IqSource, receiver: FmReceiver, station: Station) -> None:
     """Move to a new station between blocks, leaving nothing of the old one.
 
     The device, the audio stream and the scope window all stay open; only the
@@ -339,19 +330,19 @@ def retune(source: IqSource, receiver: FmReceiver, station_hz: int) -> None:
             f"{type(source).__name__} cannot retune: it satisfies IqSource but "
             "not TunableIqSource, so no station change can be applied to it."
         )
-    source.tune_to(station_hz)
+    source.tune_to(station.hz)  # the wire protocol speaks hertz
     for _ in range(BLOCKS_DISCARDED_AFTER_RETUNE):
         source.read_block()
     receiver.reset()
 
 
 def report_progress(
-    receiver: FmReceiver, station_hz: int, elapsed_s: float, overwrite: bool
+    receiver: FmReceiver, station: Station, elapsed_s: float, overwrite: bool
 ) -> None:
     """One status line. A PyCharm console is not a terminal and ignores '\\r',
     so there the line is reprinted at intervals instead of spamming every block."""
     status = (
-        f"{station_hz / 1e6:6.1f} MHz   "
+        f"{station.label:>10}   "
         f"{elapsed_s:6.1f} s   "
         f"deviation {receiver.last_deviation_rms_hz / 1e3:5.1f} kHz rms   "
         f"audio {receiver.last_audio_peak_fraction * 100:5.1f} % of full scale"
@@ -388,9 +379,9 @@ def receive_until_interrupted(
         while not stop.requested and (
             blocks_to_play is None or blocks_played < blocks_to_play
         ):
-            requested_hz = tune.take()
-            if requested_hz is not None:
-                retune(source, receiver, requested_hz)
+            requested_station = tune.take()
+            if requested_station is not None:
+                retune(source, receiver, requested_station)
 
             raw_block = source.read_block()
             if len(raw_block) < source.block_bytes:
@@ -406,7 +397,7 @@ def receive_until_interrupted(
             elapsed_s = blocks_played * BLOCK_DURATION_S
             if elapsed_s >= next_report_s:
                 report_progress(
-                    receiver, tune.current_hz, elapsed_s, console_overwrites
+                    receiver, tune.current_station, elapsed_s, console_overwrites
                 )
                 next_report_s = elapsed_s + PROGRESS_INTERVAL_S
     except KeyboardInterrupt:  # Ctrl-C before the handlers were installed
@@ -483,7 +474,7 @@ def run_with_scope(
     seconds: float | None,
     stop: StopRequest,
     tune: TuneRequest,
-    station_mhz: float,
+    station: Station,
 ) -> int:
     """Play on a worker thread while the oscilloscope owns the main thread.
 
@@ -513,10 +504,10 @@ def run_with_scope(
     # here, through the same function the --station flag uses.
     AudioScope(
         LIVE_AUDIO_SAMPLE_RATE_HZ,
-        station_mhz,
+        station,
         latest_block,
         stop,
-        on_tune=lambda tuned_mhz: tune.request(station_hz_from_mhz(tuned_mhz)),
+        on_tune=tune.request,  # the slider hands back a Station; nothing to convert
     ).run()
     receiver_thread.join(timeout=SCOPE_JOIN_TIMEOUT_S)
     return 0
@@ -526,8 +517,12 @@ def main(argv: list[str] | None = None) -> int:
     """Compose the receiver: this is the only place the hardware is opened."""
     arguments = parse_arguments(argv)
     gain_db = "auto" if str(arguments.gain).lower() == "auto" else float(arguments.gain)
-    station_hz = station_hz_from_mhz(arguments.station)
     require_valid_block_size(READ_BLOCK_SAMPLES)
+    try:
+        station = Station.from_mhz(arguments.station)
+    except StationOutOfBandError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
 
     if arguments.scope:
         unavailable = scope_unavailable_message()
@@ -540,11 +535,11 @@ def main(argv: list[str] | None = None) -> int:
     stop.install_handlers()  # here, because this is the main thread
     # Always created, with or without a GUI: it is the one place that knows
     # which station is playing, which is what the status line reports.
-    tune = TuneRequest(station_hz)
+    tune = TuneRequest(station)
 
     console_overwrites = sys.stdout.isatty()
     print(
-        f"tuned to {arguments.station:.1f} MHz, gain {gain_db} dB, "
+        f"tuned to {station.label}, gain {gain_db} dB, "
         f"{CAPTURE_SAMPLE_RATE_HZ / 1e6:.1f} MS/s -> "
         f"{LIVE_AUDIO_SAMPLE_RATE_HZ:,} Hz audio"
     )
@@ -555,12 +550,12 @@ def main(argv: list[str] | None = None) -> int:
         + ".\n"
     )
 
-    source = RtlTcpDongle(station_hz, gain_db, READ_BLOCK_SAMPLES)
+    source = RtlTcpDongle(station.hz, gain_db, READ_BLOCK_SAMPLES)
     sink = SoxAudioSink(LIVE_AUDIO_SAMPLE_RATE_HZ)
 
     if arguments.scope:
         return run_with_scope(
-            source, sink, receiver, arguments.seconds, stop, tune, arguments.station
+            source, sink, receiver, arguments.seconds, stop, tune, station
         )
 
     receive_until_interrupted(source, sink, receiver, arguments.seconds, stop, tune)
