@@ -13,8 +13,9 @@ Listening to Radio Nacional on 88.2 MHz, decoded sample by sample.
 |---|---|
 | `fm_dsp.py` | The signal chain itself: filters, discriminator, de-emphasis. |
 | `decode_fm.py` | Offline: a recorded I/Q capture becomes a mono WAV file. |
-| `play_fm.py` | Live: dongle straight to the speakers, with an optional oscilloscope. |
-| `audio_scope.py` | The waveform + spectrum window, used only by `play_fm.py --scope`. |
+| `play_fm.py` | Live: dongle straight to the speakers, with an optional scope window. |
+| `rf_spectrum.py` | The RF spectrum behind the waterfall: where the stations are. |
+| `audio_scope.py` | The `play_fm.py --scope` window: waterfall, waveform, spectrum, tuner. |
 
 ## How radio becomes sound
 
@@ -40,12 +41,17 @@ python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 ```
 
-Listen live, with a window showing the waveform and spectrum of what you hear,
-plus a slider to tune across the FM band:
+Listen live, with a window showing the 1.8 MHz of spectrum around you as a
+scrolling waterfall, the waveform and spectrum of what you hear, and a slider
+to tune across the FM band:
 
 ```bash
 .venv/bin/python3 play_fm.py --station 88.2 --scope
 ```
+
+Neighbouring stations show up as bright stripes either side of centre.
+**Click one to tune to it**; arrow keys step 100 kHz, shift+arrows jump half a
+screen along the band.
 
 Record ten seconds and decode it to a WAV instead:
 
@@ -57,6 +63,11 @@ afplay radio_nacional_88_2.wav
 
 ## Status
 
-Mono FM works, offline and live, with a live audio oscilloscope.
-Stereo is next: the 19 kHz pilot the mono filter currently discards is exactly
-what a stereo decoder needs to recover the L-R subcarrier at 38 kHz.
+Mono FM works, offline and live, with an audio oscilloscope and an RF waterfall
+you can click to tune.
+
+Next, in no fixed order: sweeping the waterfall across the whole 87.5-108.0 MHz
+band rather than the 1.8 MHz the tuner sees at once; letting the waterfall go
+outside the FM band entirely, which the tuner can do and only the demodulator
+cannot; and stereo -- the 19 kHz pilot the mono filter currently discards is
+exactly what a stereo decoder needs to recover the L-R subcarrier at 38 kHz.

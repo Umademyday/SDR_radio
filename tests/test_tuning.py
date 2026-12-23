@@ -13,12 +13,17 @@ import pytest
 from tuning import (
     FM_BAND_MAX_HZ,
     FM_BAND_MIN_HZ,
+    TUNER_MAX_HZ,
+    TUNER_MIN_HZ,
     TUNING_STEP_HZ,
+    Centre,
+    CentreOutOfTunerRangeError,
     Station,
     StationOutOfBandError,
     TuningDial,
     max_tick,
     min_tick,
+    nearest_station,
 )
 
 ALL_TICKS = range(875, 1081)  # 87.5 to 108.0 MHz inclusive
@@ -193,3 +198,103 @@ def test_applied_only_advances_when_a_station_was_handed_over() -> None:
             assert dial.applied == before
         else:
             assert dial.applied == handed_over != before
+
+
+# --- Centre: where the tuner is parked, which is not the same as a station ---
+
+
+def test_every_station_in_the_band_is_a_valid_centre() -> None:
+    """"Every Station is a Centre" has to hold for all 206 of them, not in prose."""
+    assert all(Station.from_tick(tick).centre.hz == tick * TUNING_STEP_HZ
+               for tick in ALL_TICKS)
+
+
+def test_a_centre_reaches_far_outside_the_fm_band() -> None:
+    """The point of the type: the waterfall is not limited to broadcast FM.
+
+    2 m amateur, 70 cm amateur and air band are all places the tuner can go and
+    the RF waterfall would work unchanged -- only the FM demodulator could not
+    make sense of what is there.
+    """
+    for mhz in (0.5, 24.0, 118.0, 144.0, 446.0, 1_090.0):
+        assert Centre(int(mhz * 1_000_000)).mhz == pytest.approx(mhz)
+
+
+def test_a_centre_past_the_tuner_is_refused_by_name() -> None:
+    with pytest.raises(CentreOutOfTunerRangeError, match="outside the tuner"):
+        Centre(TUNER_MAX_HZ + 1)
+    with pytest.raises(CentreOutOfTunerRangeError):
+        Centre(TUNER_MIN_HZ - 1)
+
+
+def test_the_tuner_range_contains_the_whole_fm_band() -> None:
+    """If it did not, some Station would not be a valid Centre."""
+    assert TUNER_MIN_HZ < FM_BAND_MIN_HZ and FM_BAND_MAX_HZ < TUNER_MAX_HZ
+
+
+def test_a_centre_carries_no_tick_because_the_raster_is_an_fm_allocation() -> None:
+    """Away from broadcast FM the 100 kHz grid means nothing, so it is absent."""
+    assert not hasattr(Centre(446_000_000), "tick")
+
+
+# --- nearest_station: pointing at a frequency rather than naming one --------
+
+
+def test_a_click_between_two_stations_snaps_to_the_nearer_one() -> None:
+    assert nearest_station(88_240_000).tick == 882
+    assert nearest_station(88_260_000).tick == 883
+
+
+def test_a_click_past_the_end_of_the_band_lands_on_the_edge_station() -> None:
+    """The span reaches 900 kHz past the tuner, so near a band edge it overhangs.
+
+    Clamping here is what keeps `StationOutOfBandError` out of a GUI event
+    handler, where nothing would be watching for it.
+    """
+    assert nearest_station(FM_BAND_MAX_HZ + 900_000) == Station.from_tick(max_tick())
+    assert nearest_station(FM_BAND_MIN_HZ - 900_000) == Station.from_tick(min_tick())
+
+
+def test_clicking_the_edge_station_while_tuned_to_it_asks_for_no_retune() -> None:
+    """Clamping plus the dial's suppression rule: an overhang click is a no-op."""
+    top = Station.from_tick(max_tick())
+    dial = TuningDial(top)
+
+    assert dial.select(nearest_station(FM_BAND_MAX_HZ + 900_000).tick) is None
+
+
+def test_every_frequency_in_the_band_snaps_to_a_station_within_half_a_step() -> None:
+    for hz in range(FM_BAND_MIN_HZ, FM_BAND_MAX_HZ, 7_919):  # a prime, to miss the grid
+        assert abs(nearest_station(hz).hz - hz) <= TUNING_STEP_HZ // 2
+
+
+# --- panning the span --------------------------------------------------------
+
+
+def test_a_half_span_jump_is_nine_raster_steps() -> None:
+    """Half of 1.8 MHz, in 100 kHz ticks, so the two halves of a pan overlap."""
+    from audio_scope import HALF_SPAN_TICKS, PAN_KEYS
+
+    assert HALF_SPAN_TICKS == 9
+    assert PAN_KEYS == {"left": -1, "right": 1, "shift+left": -9, "shift+right": 9}
+
+
+def test_panning_up_from_mid_band_moves_half_a_span() -> None:
+    dial = TuningDial(Station.from_mhz(88.2))
+
+    assert dial.step(882, 9) == Station.from_mhz(89.1)
+
+
+def test_a_half_span_pan_into_the_band_edge_stops_at_the_edge() -> None:
+    """`Station.stepped` clamps, so `audio_scope` needs no bounds check."""
+    near_top = Station.from_tick(max_tick() - 3)
+    dial = TuningDial(near_top)
+
+    assert dial.step(near_top.tick, 9) == Station.from_tick(max_tick())
+
+
+def test_a_half_span_pan_at_the_band_edge_suppresses_itself() -> None:
+    top = Station.from_tick(max_tick())
+    dial = TuningDial(top)
+
+    assert dial.step(top.tick, 9) is None
