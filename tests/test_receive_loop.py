@@ -28,7 +28,7 @@ STATION = Station.from_mhz(88.2)
 OTHER_STATION = Station.from_mhz(101.3)
 
 
-def run_loop(source, sink, seconds=None, tune=None, on_audio_block=None) -> FmReceiver:
+def run_loop(source, sink, seconds=None, tune=None, on_block=None) -> FmReceiver:
     receiver = FmReceiver(volume=0.7)
     receive_until_interrupted(
         source,
@@ -37,7 +37,7 @@ def run_loop(source, sink, seconds=None, tune=None, on_audio_block=None) -> FmRe
         seconds,
         StopRequest(),
         tune if tune is not None else TuneRequest(STATION),
-        on_audio_block,
+        on_block,
     )
     return receiver
 
@@ -107,10 +107,53 @@ def test_each_block_is_decoded_once_and_published_as_the_array_that_was_played(
     sink = RecordingSink()
     published: list[np.ndarray] = []
 
-    run_loop(source, sink, on_audio_block=published.append)
+    run_loop(source, sink, on_block=lambda iq, audio, station: published.append(audio))
 
     assert len(published) == len(sink.blocks) == len(synthetic_blocks)
     assert all(shown is played for shown, played in zip(published, sink.blocks))
+
+
+def test_the_waterfall_is_shown_the_unfiltered_capture_rate_iq(
+    synthetic_blocks, block_bytes
+) -> None:
+    """The RF picture must be of the whole band, not of the surviving station.
+
+    If `on_block` were handed what `FmReceiver` works on internally, the
+    waterfall would be a picture of 300 kS/s of already-filtered baseband: one
+    station, every neighbour removed, which is the opposite of its job.
+    """
+    source = ScriptedSource(synthetic_blocks, block_bytes)
+    published_iq: list[np.ndarray] = []
+
+    run_loop(
+        source,
+        RecordingSink(),
+        on_block=lambda iq, audio, station: published_iq.append(iq),
+    )
+
+    assert all(block.size == READ_BLOCK_SAMPLES for block in published_iq)
+    assert all(np.iscomplexobj(block) for block in published_iq)
+
+
+def test_a_published_block_carries_the_station_it_was_captured_on(
+    synthetic_blocks, block_bytes
+) -> None:
+    """Every waterfall row is labelled by the tuner position that produced it."""
+    source = TunableScriptedSource(synthetic_blocks, block_bytes)
+    tune = TuneRequest(STATION)
+    tune.request(OTHER_STATION)
+    stations: list[Station] = []
+
+    run_loop(
+        source,
+        RecordingSink(),
+        tune=tune,
+        on_block=lambda iq, audio, station: stations.append(station),
+    )
+
+    # The retune is taken before the first block is read, so every block that
+    # survives the two discarded ones belongs to the new station.
+    assert stations and set(stations) == {OTHER_STATION}
 
 
 def test_a_retune_tunes_then_discards_two_blocks_then_resets_the_receiver(

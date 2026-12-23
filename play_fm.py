@@ -14,7 +14,7 @@ dongle present.
     python play_fm.py                 # Radio Nacional, 88.2 MHz
     python play_fm.py --station 101.3
     python play_fm.py --seconds 10    # stop by itself instead of Ctrl-C
-    python play_fm.py --station 88.2 --scope   # plus a live audio oscilloscope
+    python play_fm.py --station 88.2 --scope   # plus an RF waterfall and audio scope
 
 The only real difference from offline decoding is *continuity*: samples arrive in
 blocks, so every filter has to remember where the previous block left off.
@@ -62,6 +62,11 @@ from fm_dsp import (
 
 # A station in every representation it needs: MHz, slider tick, hertz.
 from tuning import Station, StationOutOfBandError
+
+# How deep the scope's waterfall is, which sets how many rows may queue up
+# behind a slow redraw. Free of matplotlib, so importing it costs nothing when
+# `--scope` is not used.
+from rf_spectrum import waterfall_row_count
 
 # The dongle, the speakers and the protocols they satisfy live in radio_io.
 from radio_io import (
@@ -364,7 +369,7 @@ def receive_until_interrupted(
     seconds: float | None,
     stop: StopRequest,
     tune: TuneRequest,
-    on_audio_block: Callable[[np.ndarray], None] | None = None,
+    on_block: Callable[[np.ndarray, np.ndarray, Station], None] | None = None,
 ) -> None:
     """Pump blocks from `source` to `sink` until Ctrl-C or the time limit.
 
@@ -373,9 +378,21 @@ def receive_until_interrupted(
     no audio device. The loop does close them, though -- see `shut_down`: it is
     the only thing that knows when the stream ended.
 
-    `on_audio_block` receives the very same PCM array that was just played, so
-    the oscilloscope shows exactly what is audible and each block is decoded
-    only once. It must return quickly: it runs in the audio path.
+    `on_block` is how the `--scope` window sees the stream, and it is handed the
+    block at both of the stages a display cares about:
+
+    * `iq_at_capture_rate` -- the full 1.8 MHz the tuner saw, which is what the
+      RF waterfall is a picture of. It has to come from here rather than from
+      inside `FmReceiver`, because the first thing the receiver does is filter
+      every neighbouring station out of it.
+    * `audio_pcm16` -- the very same array that was just played, so the
+      oscilloscope shows exactly what is audible and no block is decoded twice.
+
+    The station travels with them: a retune asked for by the GUI is not applied
+    until the top of some later block, so "which station is tuned?" asked at
+    draw time would mislabel the blocks in between.
+
+    It must return quickly: it runs in the audio path.
     """
     console_overwrites = sys.stdout.isatty()
     blocks_to_play = None if seconds is None else math.ceil(seconds / BLOCK_DURATION_S)
@@ -398,8 +415,8 @@ def receive_until_interrupted(
             iq_block = cu8_bytes_to_iq(np.frombuffer(raw_block, dtype=np.uint8))
             audio_pcm16 = receiver.process(iq_block)
             sink.write(audio_pcm16)
-            if on_audio_block is not None:
-                on_audio_block(audio_pcm16)
+            if on_block is not None:
+                on_block(iq_block, audio_pcm16, tune.current_station)
             blocks_played += 1
             elapsed_s = blocks_played * BLOCK_DURATION_S
             if elapsed_s >= next_report_s:
@@ -452,7 +469,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--scope", action="store_true",
-        help="also show a live oscilloscope of the decoded audio (needs matplotlib)",
+        help="also show the RF waterfall, audio scope and tuning slider "
+             "(needs matplotlib)",
     )
     return parser.parse_args(argv)
 
@@ -483,23 +501,27 @@ def run_with_scope(
     tune: TuneRequest,
     station: Station,
 ) -> int:
-    """Play on a worker thread while the oscilloscope owns the main thread.
+    """Play on a worker thread while the scope window owns the main thread.
 
     macOS will only run a GUI event loop on the main thread, and the audio pump
     must never wait for a redraw, so the two swap places compared to the plain
-    CLI: the receiver moves to a background thread and hands finished audio
-    blocks over through a single slot.
+    CLI: the receiver moves to a background thread and hands finished blocks
+    over through a single slot.
     """
     # Free: `scope_unavailable_message` already imported this successfully in
     # `main`, before any hardware was opened.
-    from audio_scope import AudioScope, LatestAudioBlock
+    from audio_scope import AudioScope, ScopeFeed
 
-    latest_block = LatestAudioBlock()
+    # Bounded by the depth of the history: a backlog deeper than the picture
+    # could only hold rows that would scroll straight off it.
+    feed = ScopeFeed(
+        waterfall_row_count(AUDIO_SAMPLES_PER_BLOCK / LIVE_AUDIO_SAMPLE_RATE_HZ)
+    )
 
     def pump_audio() -> None:
         try:
             receive_until_interrupted(
-                source, sink, receiver, seconds, stop, tune, latest_block.publish
+                source, sink, receiver, seconds, stop, tune, feed.publish
             )
         finally:
             stop.request()  # closes the window if playback ended on its own
@@ -507,13 +529,11 @@ def run_with_scope(
     receiver_thread = threading.Thread(target=pump_audio, name="fm-receiver", daemon=True)
     receiver_thread.start()
 
-    # The slider hands back MHz and the station-to-hardware conversion happens
-    # here, through the same function the --station flag uses.
     AudioScope(
         LIVE_AUDIO_SAMPLE_RATE_HZ,
         AUDIO_SAMPLES_PER_BLOCK,
         station,
-        latest_block,
+        feed,
         stop,
         on_tune=tune.request,  # the slider hands back a Station; nothing to convert
     ).run()

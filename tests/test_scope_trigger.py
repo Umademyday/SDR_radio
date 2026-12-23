@@ -163,7 +163,7 @@ def test_constructing_the_scope_with_a_mis_sized_block_refuses_early() -> None:
     matplotlib.use("Agg")  # headless: no window should be created either way
     from matplotlib import pyplot
 
-    from audio_scope import AudioScope, LatestAudioBlock
+    from audio_scope import AudioScope, ScopeFeed
     from play_fm import StopRequest
     from tuning import Station
 
@@ -174,7 +174,7 @@ def test_constructing_the_scope_with_a_mis_sized_block_refuses_early() -> None:
             LIVE_AUDIO_SAMPLE_RATE_HZ,
             1_920,  # one step down the block grid
             Station.from_mhz(88.2),
-            LatestAudioBlock(),
+            ScopeFeed(row_capacity=4),
             StopRequest(),
         )
 

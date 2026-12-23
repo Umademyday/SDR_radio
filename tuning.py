@@ -1,9 +1,24 @@
 #!/usr/bin/env python3
 """A broadcast-FM station: which one is tuned, and how it is written down.
 
-Two things live here. `Station` is the one place a frequency changes
-representation. `TuningDial` is the policy for choosing one -- what the slider
+Three things live here. `Station` is the one place a frequency changes
+representation. `Centre` is where the tuner is parked, which is a wider idea
+than a station. `TuningDial` is the policy for choosing one -- what the slider
 does, with no slider in it.
+
+**Station and Centre are deliberately not the same type.** A Station is a
+broadcast FM station: on the 100 kHz raster, inside 87.5-108.0 MHz, and
+therefore something `FmReceiver` can actually demodulate -- the band check is
+what stops a frequency the chain cannot handle reaching the tuner and coming
+back as noise. A Centre is merely where the tuner sits, anywhere the R828D can
+reach, and demodulating what is there is not its problem. Every Station is a
+valid Centre; most Centres are not Stations.
+
+The distinction exists because the RF waterfall needs one and not the other: it
+is a picture of raw spectrum, so it works identically at 88.2 MHz and at
+446 MHz, and nothing about it should inherit a limit that belongs to the FM
+demodulator. Keeping Centre separate is what lets the tuner's range be widened
+later without that change reaching into the audio chain.
 
 
 A station gets written three ways in this project -- as megahertz on the command
@@ -47,9 +62,67 @@ TUNING_STEP_HZ = 100_000  # the raster broadcast FM is allocated on
 FM_BAND_MIN_HZ = 87_500_000
 FM_BAND_MAX_HZ = 108_000_000
 
+# How far the tuner itself can go, which is a different and much larger question
+# than which stations can be demodulated. The R828D covers roughly 24 MHz up,
+# and the Blog V4's built-in HF upconverter reaches down to about 500 kHz.
+#
+# **These are the published figures for the tuner and the board, not measured on
+# this unit** -- confirm with `rtl_test` once the dongle is back on the bus, and
+# correct them here if they are wrong. Nothing depends on them yet: every Centre
+# the waterfall is handed today comes from an in-band Station, so the check is
+# dormant until the frequency range is actually widened.
+TUNER_MIN_HZ = 500_000
+TUNER_MAX_HZ = 1_766_000_000
+
 
 class StationOutOfBandError(ValueError):
     """A frequency outside the broadcast FM band this receiver is built for."""
+
+
+class CentreOutOfTunerRangeError(ValueError):
+    """A frequency the tuner cannot be parked on at all."""
+
+
+@dataclass(frozen=True, order=True)
+class Centre:
+    """Where the tuner is parked: the frequency a span of spectrum sits on.
+
+    What the RF waterfall is centred on, and the only frequency idea that
+    survives outside broadcast FM. It carries no raster and no tick, because
+    neither means anything away from the FM band: the 100 kHz grid is a
+    broadcast-FM allocation, not a property of the tuner.
+
+    Since this receiver has no offset tuning, the Centre of the picture is
+    always the frequency being demodulated as well -- which is why panning the
+    waterfall necessarily changes what is playing.
+    """
+
+    hz: int
+
+    def __post_init__(self) -> None:
+        if not TUNER_MIN_HZ <= self.hz <= TUNER_MAX_HZ:
+            raise CentreOutOfTunerRangeError(
+                f"{self.hz / HZ_PER_MHZ:.3f} MHz is outside the tuner's range "
+                f"({TUNER_MIN_HZ / HZ_PER_MHZ:.3f}-{TUNER_MAX_HZ / HZ_PER_MHZ:.0f} MHz)."
+            )
+
+    @property
+    def mhz(self) -> float:
+        return self.hz / HZ_PER_MHZ
+
+    @property
+    def label(self) -> str:
+        """How a frequency is written for a human: "88.2 MHz".
+
+        One decimal for anything on the raster, which is every real station;
+        more only when a frequency actually needs them, so a hand-typed
+        `--station 88.25` is not displayed as 88.2.
+
+        Lives on Centre rather than on Station because the waterfall labels
+        whatever the tuner is parked on, which need not be a station at all.
+        """
+        digits = f"{self.mhz:.3f}".rstrip("0")
+        return f"{digits}0 MHz" if digits.endswith(".") else f"{digits} MHz"
 
 
 @dataclass(frozen=True, order=True)
@@ -92,15 +165,19 @@ class Station:
         return self.hz / HZ_PER_MHZ
 
     @property
-    def label(self) -> str:
-        """How a station is written for a human: "88.2 MHz".
+    def centre(self) -> Centre:
+        """This station as a tuner position -- always valid, never raises.
 
-        One decimal for anything on the raster, which is every real station;
-        more only when a station actually needs them, so a hand-typed
-        `--station 88.25` is not displayed as 88.2.
+        The one-way conversion that makes "every Station is a Centre" real in
+        the code rather than only in the docstring. There is deliberately no
+        conversion back: most Centres are not Stations, so it could only fail.
         """
-        digits = f"{self.mhz:.3f}".rstrip("0")
-        return f"{digits}0 MHz" if digits.endswith(".") else f"{digits} MHz"
+        return Centre(self.hz)
+
+    @property
+    def label(self) -> str:
+        """How a station is written for a human: "88.2 MHz". See `Centre.label`."""
+        return self.centre.label
 
     def stepped(self, steps: int) -> Station:
         """The station `steps` raster positions away, clamped to the band.
@@ -122,6 +199,25 @@ def min_tick() -> int:
 def max_tick() -> int:
     """Highest slider position in the band (1080 = 108.0 MHz)."""
     return FM_BAND_MAX_HZ // TUNING_STEP_HZ
+
+
+def nearest_station(frequency_hz: float) -> Station:
+    """The in-band raster station closest to an arbitrary frequency.
+
+    For pointing at a frequency rather than naming one: clicking a stripe on the
+    waterfall lands on whatever hertz that pixel covers, which is neither on the
+    100 kHz raster nor necessarily inside the band -- the picture spans the
+    tuner's whole +/-900 kHz, so near 87.5 or 108.0 MHz part of it is outside
+    the band entirely.
+
+    Snapping and clamping both happen here rather than at the call site, so a
+    click past the end of the band is a no-op (it lands on the edge station,
+    which `TuningDial` then recognises as already tuned) instead of a
+    `StationOutOfBandError` raised inside a GUI event handler, where nothing is
+    watching for it.
+    """
+    tick = int(round(frequency_hz / TUNING_STEP_HZ))
+    return Station.from_tick(max(min_tick(), min(max_tick(), tick)))
 
 
 class TuningDial:

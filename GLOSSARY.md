@@ -57,8 +57,32 @@ _Avoid_: step, notch, slider value
 **Band**:
 The 87.5-108.0 MHz range this receiver is built for. A Station outside it is
 refused: the sample rate, deviation limit and de-emphasis all assume broadcast
-FM.
+FM. Not the width of what the dongle can see at once -- that is a Span.
 _Avoid_: range, spectrum
+
+**Centre**:
+Where the tuner is parked, as whole Hz. Wider than a Station: a Centre may be
+anywhere the tuner can reach, and nothing promises the receiver can demodulate
+what is there. Every Station is a Centre; most Centres are not Stations.
+_Avoid_: frequency, tuning, station (that is the narrower idea)
+
+**Span**:
+The stretch of spectrum the dongle sees in one go -- 1.8 MHz, the capture
+sample rate -- sitting on the Centre. About nine raster positions either side
+of the tuned Station. With no offset tuning the Span always straddles what is
+playing, which is why moving the Span changes what you hear.
+_Avoid_: band, window, bandwidth
+
+**Bin**:
+One frequency cell of a Span, 1,758 Hz wide. What a single column of the
+Waterfall is a measurement of.
+_Avoid_: bucket, channel, step
+
+**Waterfall**:
+The scrolling picture of a Span: one Block per row, power as colour, newest
+along the bottom edge. It shows where transmitters are, not what any of them is
+saying.
+_Avoid_: spectrogram, heatmap, plot
 
 **Block**:
 One fixed-size batch of samples, the unit the live receiver works in. Its size is
